@@ -28,6 +28,11 @@ const BARREL_LEN = 130
 const OVAL_RX = 92
 const OVAL_RY = 52
 const OVAL_Y = 120
+// The reading stands under its oval. In portrait the field is scaled down to about a third,
+// so the type is larger there. READING_ROOM keeps the readings of neighbours apart.
+const READING_SIZE = 22
+const READING_SIZE_PORTRAIT = 28
+const READING_ROOM = 184
 
 // ----- Tuning -----
 const MAX_ANGLE = 72          // degrees from vertical, each side
@@ -48,6 +53,7 @@ const MUTE_STORAGE_KEY = 'canonPotatoMuted'
 interface Oval {
   cardId: string
   word: string
+  reading?: string
   correct: boolean
   x: number
   y: number
@@ -105,6 +111,7 @@ function buildRound(cards: Card[], avoidId: string | null): {
   const ovals: Oval[] = chosen.map((c, i) => ({
     cardId: c.id,
     word: nfc(c.translation.foreignWord.value),
+    reading: nfc(c.translation.transliteration ?? '') || undefined,
     correct: c.id === target.id,
     x: count === 1 ? VIEW_W / 2 : margin + (span * i) / (count - 1),
     y: OVAL_Y,
@@ -116,6 +123,23 @@ function buildRound(cards: Card[], avoidId: string | null): {
     pos: target.translation.partOfSpeech,
     targetId: target.id,
   }
+}
+
+// The field is drawn again on every frame, so each reading is measured once.
+const readingSizes = new Map<string, number>()
+
+/** The largest size up to `size` at which the reading is not wider than READING_ROOM. */
+function readingSize(text: string, size: number): number {
+  const key = `${size}|${text}`
+  let fitted = readingSizes.get(key)
+  if (fitted === undefined) {
+    const pen = document.createElement('canvas').getContext('2d')
+    if (!pen) return size
+    pen.font = `italic 600 ${size}px ${getComputedStyle(document.body).fontFamily}`
+    fitted = Math.min(size, (size * READING_ROOM) / pen.measureText(text).width)
+    readingSizes.set(key, fitted)
+  }
+  return fitted
 }
 
 function pointInOval(px: number, py: number, o: Oval): boolean {
@@ -147,11 +171,13 @@ export default function PotatoGame({ cards, onGameOver, onExit, loadTtsFile, dev
   // nudge the gun down into the lower band — by HALF the gap between the centered
   // and bottom-anchored positions — so it sits lower without dragging the ovals.
   const [gunDy, setGunDy] = useState(0)
+  const [isPortrait, setIsPortrait] = useState(false)
   const pivotYRef = useRef(PIVOT_Y)
   useEffect(() => {
     function measure() {
       const svg = svgRef.current
       const portrait = window.matchMedia('(orientation: portrait)').matches
+      setIsPortrait(portrait)
       if (!svg || !portrait) { pivotYRef.current = PIVOT_Y; setGunDy(0); return }
       const rect = svg.getBoundingClientRect()
       const scale = rect.width / VIEW_W            // meet → fit width in portrait
@@ -514,7 +540,7 @@ export default function PotatoGame({ cards, onGameOver, onExit, loadTtsFile, dev
   const m = model.current
   const secs = Math.ceil(m.timeLeft)
   const lowTime = m.timeLeft <= 5
-  const missedLearnedWord = m.ovals.find(o => o.correct)?.word
+  const missed = m.ovals.find(o => o.correct)
 
   return (
     <div className="screen game-screen">
@@ -554,6 +580,7 @@ export default function PotatoGame({ cards, onGameOver, onExit, loadTtsFile, dev
           {m.ovals.map((o, i) => {
             const len = o.word.length
             const fontSize = len > 14 ? 18 : len > 9 ? 24 : 30
+            const readingBase = isPortrait ? READING_SIZE_PORTRAIT : READING_SIZE
             return (
               <g key={`${o.cardId}-${i}`}>
                 <ellipse
@@ -573,6 +600,18 @@ export default function PotatoGame({ cards, onGameOver, onExit, loadTtsFile, dev
                 >
                   {o.word}
                 </text>
+                {o.reading && (
+                  <text
+                    x={o.x}
+                    y={o.y + OVAL_RY + readingBase}
+                    className="oval-reading"
+                    fontSize={readingSize(o.reading, readingBase)}
+                    textAnchor="middle"
+                    dominantBaseline="central"
+                  >
+                    {o.reading}
+                  </text>
+                )}
               </g>
             )
           })}
@@ -697,13 +736,16 @@ export default function PotatoGame({ cards, onGameOver, onExit, loadTtsFile, dev
             <div className="panel">
               <h1>Game Over</h1>
               <p className="final-score">Score: <b>{m.score}</b></p>
-              {missedLearnedWord && (
+              {missed && (
                 <div className="missed-word" aria-label="Word missed">
                   <span className="missed-word-label">The word was</span>
                   <span className="missed-word-pair">
                     <span className="missed-word-english">{m.english}</span>
                     <span className="missed-word-divider" aria-hidden="true">→</span>
-                    <span className="missed-word-learned">{missedLearnedWord}</span>
+                    <span className="missed-word-learned">
+                      {missed.word}
+                      {missed.reading && <small className="missed-word-reading">{missed.reading}</small>}
+                    </span>
                   </span>
                 </div>
               )}
