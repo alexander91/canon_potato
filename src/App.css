@@ -197,6 +197,12 @@
   paint-order: stroke;
 }
 
+.oval-reading {
+  fill: #b9c8f0;
+  font-style: italic;
+  font-weight: 600;
+}
+
 .hit-flash {
   fill: #ffd24a;
 }
@@ -411,6 +417,14 @@
 
 .missed-word-learned {
   color: #ffb24a;
+}
+
+.missed-word-reading {
+  display: block;
+  color: #b9c8f0;
+  font-size: 16px;
+  font-style: italic;
+  font-weight: 600;
 }
 
 @keyframes blink {
