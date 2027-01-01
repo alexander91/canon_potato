@@ -25,7 +25,6 @@ export interface Translation {
     englishWord: Word;
     foreignWord: Word;
     transliteration?: string;
-    ttsFile?: string;
     enrichment?: WordEnrichment;
 }
 
@@ -38,6 +37,5 @@ export interface Card {
     translation: Translation;
     imageUrlSmall: string;
     imageUrlLarge: string;
-    ttsFile?: string;
     score?: number;
 }
