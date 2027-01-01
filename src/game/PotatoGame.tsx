@@ -1,16 +1,17 @@
 import { useEffect, useRef, useState, useCallback } from 'react'
+import type { CardAudioClient } from '@memdecks/mp-client'
 import { Card } from '../types'
-
-export interface CardScore {
-  cardId: string
-  score: number
-}
+import { partOfSpeechName, t } from '../i18n'
 
 interface PotatoGameProps {
   cards: Card[]
-  onGameOver: (scores: CardScore[]) => void
+  /** Absent in the sample deck, which has no recordings. */
+  audio: CardAudioClient | null
+  /** One answer about the card of the round. */
+  onPractice: (cardId: string, correct: boolean) => void
+  /** The player is done with the finished game. */
+  onFinish: () => void
   onExit: () => void
-  loadTtsFile?: (path: string) => Promise<Blob | null>
   devMode?: boolean
 }
 
@@ -46,6 +47,9 @@ const MAX_OVALS = 5
 // cannon far below the 1000×600 playfield.
 const AIM_GUIDE_LEN = Math.hypot(VIEW_W, VIEW_H) * 2
 
+/** The main pointer is a finger, so there is no mouse and most likely no keyboard. */
+const TOUCH = window.matchMedia('(pointer: coarse)').matches
+
 type Phase = 'ready' | 'playing' | 'over'
 
 const MUTE_STORAGE_KEY = 'canonPotatoMuted'
@@ -77,7 +81,6 @@ interface GameModel {
   loaded: boolean
   reloadLeft: number
   score: number
-  scoreMap: Record<string, number>
   flash: { x: number; y: number; t: number } | null
   recentTargetId: string | null
 }
@@ -157,7 +160,7 @@ function barrelTip(angleDeg: number, pivotY = PIVOT_Y): { x: number; y: number }
   }
 }
 
-export default function PotatoGame({ cards, onGameOver, onExit, loadTtsFile, devMode }: PotatoGameProps) {
+export default function PotatoGame({ cards, audio, onPractice, onFinish, onExit, devMode }: PotatoGameProps) {
   const [, forceRender] = useState(0)
   const tick = useCallback(() => forceRender(v => (v + 1) & 0xffff), [])
 
@@ -197,77 +200,42 @@ export default function PotatoGame({ cards, onGameOver, onExit, loadTtsFile, dev
   }, [])
   const rafRef = useRef<number | null>(null)
   const lastTs = useRef<number | null>(null)
-  const reportedOver = useRef(false)
+  // Read by the main loop, which must not start again on every render of the parent.
+  const practiceRef = useRef(onPractice)
+  practiceRef.current = onPractice
 
-  // Word pronunciation (TTS) on correct hit. Cards without ttsFile stay silent.
+  // The learned word is heard on a correct hit. A card without a recording stays silent.
   const [muted, setMuted] = useState(() => localStorage.getItem(MUTE_STORAGE_KEY) === '1')
   const mutedRef = useRef(muted)
-  const ttsSource = useRef<Map<string, string>>(new Map())
-  const ttsAudio = useRef<Map<string, HTMLAudioElement>>(new Map())
-  const ttsLoading = useRef<Map<string, Promise<HTMLAudioElement | null>>>(new Map())
-  const ttsObjectUrls = useRef<Set<string>>(new Set())
-  const ttsGeneration = useRef(0)
+  const wordAudio = useRef(new Map<string, Promise<HTMLAudioElement | null>>())
   const queuedRound = useRef<ReturnType<typeof buildRound> | null>(null)
   useEffect(() => {
-    const sources = new Map<string, string>()
-    for (const c of cards) {
-      const source = c.translation.ttsFile ?? c.ttsFile
-      if (source) sources.set(c.id, source)
-    }
-    ttsSource.current = sources
-    const generation = ++ttsGeneration.current
-    const audios = ttsAudio.current
-    const loading = ttsLoading.current
-    const objectUrls = ttsObjectUrls.current
+    const loaded = wordAudio.current
     return () => {
-      if (ttsGeneration.current === generation) ttsGeneration.current += 1
-      audios.forEach(a => { a.pause(); a.src = '' })
-      audios.clear()
-      loading.clear()
-      objectUrls.forEach(url => URL.revokeObjectURL(url))
-      objectUrls.clear()
+      loaded.forEach(sound => void sound.then(element => element?.pause()))
+      loaded.clear()
     }
   }, [cards])
 
-  const ensureWordAudio = useCallback(async (cardId: string): Promise<HTMLAudioElement | null> => {
-    const cached = ttsAudio.current.get(cardId)
-    if (cached) return cached
-
-    const pending = ttsLoading.current.get(cardId)
-    if (pending) return pending
-
-    const source = ttsSource.current.get(cardId)
-    if (!source) return null
-
-    const generation = ttsGeneration.current
+  const ensureWordAudio = useCallback((cardId: string): Promise<HTMLAudioElement | null> => {
+    const known = wordAudio.current.get(cardId)
+    if (known) return known
     const request = (async () => {
-      try {
-        let url = source
-        if (!/^https?:\/\//i.test(source)) {
-          if (!loadTtsFile) return null
-          const blob = await loadTtsFile(source)
-          if (!blob || ttsGeneration.current !== generation) return null
-          url = URL.createObjectURL(blob)
-          ttsObjectUrls.current.add(url)
-        }
-
-        if (ttsGeneration.current !== generation) return null
-        const audio = new Audio(url)
-        audio.preload = 'auto'
-        audio.load()
-        ttsAudio.current.set(cardId, audio)
-        return audio
-      } catch (err) {
-        console.warn('TTS preload failed:', err)
-        return null
-      }
-    })()
-    ttsLoading.current.set(cardId, request)
-    void request.finally(() => {
-      if (ttsLoading.current.get(cardId) === request) ttsLoading.current.delete(cardId)
+      const answer = await audio?.resolve(cardId)
+      if (answer?.status !== 'ready') return null
+      const element = new Audio(answer.url)
+      element.preload = 'auto'
+      element.load()
+      return element
+    })().catch(err => {
+      console.warn('Word audio failed to load:', err)
+      return null
     })
+    wordAudio.current.set(cardId, request)
+    // A recording that is not there yet is asked for again the next time.
+    void request.then(element => { if (!element) wordAudio.current.delete(cardId) })
     return request
-  }, [loadTtsFile])
+  }, [audio])
 
   function toggleMute() {
     setMuted(prev => {
@@ -286,10 +254,10 @@ export default function PotatoGame({ cards, onGameOver, onExit, loadTtsFile, dev
 
   function playWordSound(cardId: string) {
     if (mutedRef.current) return
-    void ensureWordAudio(cardId).then(audio => {
-      if (!audio || mutedRef.current) return
-      audio.currentTime = 0
-      audio.play().catch(err => console.warn('TTS playback failed:', err))
+    void ensureWordAudio(cardId).then(sound => {
+      if (!sound || mutedRef.current) return
+      sound.currentTime = 0
+      sound.play().catch(err => console.warn('TTS playback failed:', err))
     })
   }
 
@@ -304,14 +272,13 @@ export default function PotatoGame({ cards, onGameOver, onExit, loadTtsFile, dev
     loaded: true,
     reloadLeft: 0,
     score: 0,
-    scoreMap: {},
     flash: null,
     recentTargetId: null,
   })
 
   // Prepare the opening word while the instructions are visible. Afterwards,
   // each active round keeps the following word warm so a correct hit can play
-  // from the in-memory audio cache instead of waiting on Supabase.
+  // at once instead of waiting for the network.
   useEffect(() => {
     const firstRound = buildRound(cards, null)
     queuedRound.current = firstRound
@@ -358,12 +325,8 @@ export default function PotatoGame({ cards, onGameOver, onExit, loadTtsFile, dev
     const m = model.current
     m.phase = 'over'
     m.projectile = null
-    if (!reportedOver.current) {
-      reportedOver.current = true
-      const scores = Object.entries(m.scoreMap).map(([cardId, score]) => ({ cardId, score }))
-      onGameOver(scores)
-    }
-  }, [onGameOver])
+    if (m.recentTargetId) practiceRef.current(m.recentTargetId, false)
+  }, [])
 
   // Main loop.
   useEffect(() => {
@@ -413,12 +376,13 @@ export default function PotatoGame({ cards, onGameOver, onExit, loadTtsFile, dev
               resolved = true
               if (o.correct) {
                 m.score += 1
-                m.scoreMap[o.cardId] = (m.scoreMap[o.cardId] || 0) + 1
+                practiceRef.current(o.cardId, true)
                 m.flash = { x: o.x, y: o.y, t: 0.4 }
                 playWordSound(o.cardId)
                 newRound() // advance; reload (if any) continues into the new word
               } else {
                 m.projectile = null // wrong oval: shot wasted, keep playing
+                if (m.recentTargetId) practiceRef.current(m.recentTargetId, false)
               }
               break
             }
@@ -474,12 +438,10 @@ export default function PotatoGame({ cards, onGameOver, onExit, loadTtsFile, dev
     const m = model.current
     newRound()
     m.score = 0
-    m.scoreMap = {}
     m.angleDeg = 0
     m.loaded = true
     m.reloadLeft = 0
     m.flash = null
-    reportedOver.current = false
     m.phase = 'playing'
   }
 
@@ -547,21 +509,21 @@ export default function PotatoGame({ cards, onGameOver, onExit, loadTtsFile, dev
       {/* HUD */}
       <div className="hud">
         <div className="hud-item">
-          <span className="hud-label">SCORE</span>
+          <span className="hud-label">{t('score')}</span>
           <span className="hud-value">{m.score}</span>
         </div>
         <div className={`hud-item timer${lowTime ? ' timer-low' : ''}`}>
-          <span className="hud-label">TIMER</span>
+          <span className="hud-label">{t('timer')}</span>
           <span className="hud-value">{secs}</span>
         </div>
         {import.meta.env.DEV && devMode && <span className="dev-badge">DEV</span>}
-        <button className="btn btn-exit" onClick={onExit}>✕</button>
+        <button className="btn btn-exit" onClick={onExit} aria-label={t('exit')}>✕</button>
       </div>
 
       <button
         className="btn btn-sound"
         onClick={toggleMute}
-        aria-label={muted ? 'Unmute word sounds' : 'Mute word sounds'}
+        aria-label={t(muted ? 'unmute' : 'mute')}
       >
         {muted ? '🔇' : '🔊'}
       </button>
@@ -698,18 +660,18 @@ export default function PotatoGame({ cards, onGameOver, onExit, loadTtsFile, dev
           })()}
         </svg>
 
-        {/* English word to shoot — bottom-right per the design sketch */}
+        {/* Word to shoot — bottom-right per the design sketch */}
         {m.phase === 'playing' && (
           <div className="target-word">
-            <span className="target-label">shoot</span>
+            <span className="target-label">{t('shoot')}</span>
             <span className="target-en">{m.english}</span>
-            {m.pos && <span className="target-pos">{m.pos}</span>}
+            {m.pos && <span className="target-pos">{partOfSpeechName(m.pos)}</span>}
           </div>
         )}
 
         {/* Reloading label near the gun */}
         {m.phase === 'playing' && !m.loaded && (
-          <div className="reload-label">Reloading…</div>
+          <div className="reload-label">{t('reloading')}</div>
         )}
 
         {/* Ready overlay */}
@@ -717,15 +679,14 @@ export default function PotatoGame({ cards, onGameOver, onExit, loadTtsFile, dev
           <div className="overlay start-overlay" onClick={startPlaying}>
             <div className="panel">
               <h1>Canon Potato</h1>
-              <p>Rotate the cannon and shoot the bubble that matches the English word.</p>
+              <p>{t('intro')}</p>
               <ul className="help">
-                <li><b>Move the mouse</b> — aim</li>
-                <li><b>Click</b> or <b>Space</b> — fire</li>
-                <li>or <b>◀ ▶</b> / <b>A D</b> to aim</li>
-                <li>Every shot empties the gun — wait to <b>reload</b></li>
-                <li>Timer hits 0 → game over</li>
+                <li>{t(TOUCH ? 'touchAim' : 'mouseAim')}</li>
+                <li>{t(TOUCH ? 'touchFire' : 'mouseFire')}</li>
+                <li>{t('reload')}</li>
+                <li>{t('time', { seconds: ROUND_TIME })}</li>
               </ul>
-              <button className="btn btn-primary" onClick={startPlaying}>Start</button>
+              <button className="btn btn-primary" onClick={startPlaying}>{t('start')}</button>
             </div>
           </div>
         )}
@@ -734,11 +695,11 @@ export default function PotatoGame({ cards, onGameOver, onExit, loadTtsFile, dev
         {m.phase === 'over' && (
           <div className="overlay over-overlay">
             <div className="panel">
-              <h1>Game Over</h1>
-              <p className="final-score">Score: <b>{m.score}</b></p>
+              <h1>{t('over')}</h1>
+              <p className="final-score">{t('score')}: <b>{m.score}</b></p>
               {missed && (
-                <div className="missed-word" aria-label="Word missed">
-                  <span className="missed-word-label">The word was</span>
+                <div className="missed-word" aria-label={t('missed')}>
+                  <span className="missed-word-label">{t('missed')}</span>
                   <span className="missed-word-pair">
                     <span className="missed-word-english">{m.english}</span>
                     <span className="missed-word-divider" aria-hidden="true">→</span>
@@ -750,8 +711,8 @@ export default function PotatoGame({ cards, onGameOver, onExit, loadTtsFile, dev
                 </div>
               )}
               <div className="game-actions">
-                <button className="btn btn-primary" onClick={restart}>Play Again</button>
-                <button className="btn btn-secondary" onClick={onExit}>Back to Translator</button>
+                <button className="btn btn-primary" onClick={restart}>{t('again')}</button>
+                <button className="btn btn-secondary" onClick={onFinish}>{t('finish')}</button>
               </div>
             </div>
           </div>

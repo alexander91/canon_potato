@@ -1,19 +1,14 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
-import { createClient, SupabaseClient } from '@supabase/supabase-js'
+import { useEffect, useRef, useState } from 'react'
+import { createCardAudio, initGame } from '@memdecks/mp-client'
+import type { CardAudioClient, GameSession, TranslatorBridge } from '@memdecks/mp-client'
 import { Card } from './types'
-import {
-  isTranslatorInit,
-  isTranslatorTokenRefresh,
-  sendGameClose,
-  sendGameReady,
-} from './translatorBridge'
-import type { TranslatorInit } from './translatorBridge'
-import PotatoGame, { CardScore } from './game/PotatoGame'
+import { reportCardPractice } from './translatorBridge'
+import { setLocale, t } from './i18n'
+import PotatoGame from './game/PotatoGame'
 import { DEV_CARDS } from './devCards'
 import './App.css'
 
 const MIN_CARDS = 4
-const HANDSHAKE_TIMEOUT_MS = 3000
 
 /** Normalize Unicode text to NFC so Armenian և (U+0587) stays a single glyph */
 function nfc(s: string): string {
@@ -28,8 +23,6 @@ function toOptionalNumber(value: unknown): number | undefined {
   }
   return undefined
 }
-
-const TTS_BUCKET = 'words_tts_collection'
 
 function rowToCard(row: Record<string, unknown>): Card {
   const wordId = toOptionalNumber(row['word_id'])
@@ -49,7 +42,6 @@ function rowToCard(row: Record<string, unknown>): Card {
       englishWord: { id: crypto.randomUUID(), value: nfc(row['source_word'] as string), language: row['source_lang'] as Card['languagePair'][0] },
       foreignWord: { id: crypto.randomUUID(), value: nfc(row['target_word'] as string), language: row['target_lang'] as Card['languagePair'][0] },
       transliteration: (row['transliteration'] as string | null) ? nfc(row['transliteration'] as string) : undefined,
-      ttsFile: (row['ttsfile'] as string) || undefined,
     },
     imageUrlSmall: row['img_url_small'] as string,
     imageUrlLarge: row['img_url_large'] as string,
@@ -57,163 +49,76 @@ function rowToCard(row: Record<string, unknown>): Card {
   }
 }
 
+async function loadCards(session: GameSession): Promise<Card[]> {
+  // The website also hands its session to this game; the game token is enough everywhere.
+  const token = session.gameToken ?? session.accessToken
+  if (!token) throw new Error(t('errLogin'))
+  const answer = await fetch(`${session.apiBase}/api/cards`, { headers: { Authorization: `Bearer ${token}` } })
+  if (!answer.ok) throw new Error(t('errLoad'))
+  const rows: unknown = await answer.json()
+  const all = Array.isArray(rows) ? rows.map(rowToCard) : []
+  const allowed = session.cards?.length ? new Set(session.cards.map(card => card.cardId)) : null
+  const cards = allowed ? all.filter(card => allowed.has(card.id)) : all
+  if (cards.length < MIN_CARDS) throw new Error(t('errFew', { count: MIN_CARDS }))
+  return cards
+}
+
 function App() {
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
   const [cards, setCards] = useState<Card[]>([])
   const [devMode, setDevMode] = useState(false)
-
-  // Token used as Bearer for Translator API calls. With Supabase it's the live
-  // session token; with the emulator it's the plain accessToken from init.
-  const supabaseRef = useRef<SupabaseClient | null>(null)
-  const apiBaseRef = useRef('')
-  const tokenRef = useRef<string | null>(null)
+  const [audio, setAudio] = useState<CardAudioClient | null>(null)
+  const bridge = useRef<TranslatorBridge | null>(null)
+  const practised = useRef(false)
 
   useEffect(() => {
-    let initialized = false
-
-    async function initOnce(init: TranslatorInit) {
-      if (initialized) return
-      initialized = true
-      await initWithCredentials(init)
-    }
-
-    sendGameReady()
-
-    function onMessage(e: MessageEvent) {
-      if (isTranslatorInit(e.data)) {
-        initOnce(e.data)
-      }
-      if (isTranslatorTokenRefresh(e.data)) {
-        tokenRef.current = e.data.accessToken
-        supabaseRef.current?.auth.setSession({
-          access_token: e.data.accessToken,
-          refresh_token: e.data.refreshToken,
-        }).catch(err => console.warn('Failed to apply refreshed token in game:', err))
+    let cancelled = false
+    async function boot() {
+      const host = await initGame()
+      if (cancelled) return
+      bridge.current = host
+      setLocale(host.session?.uiLocale)
+      if (host.session) {
+        const loaded = await loadCards(host.session)
+        if (cancelled) return
+        setAudio(createCardAudio(host.session))
+        setCards(loaded)
+      } else if (window.parent !== window) {
+        throw new Error(t('errOpen'))
+      } else {
+        // Opened directly, without a host: the sample deck.
+        setDevMode(true)
+        setCards(DEV_CARDS)
       }
     }
-    window.addEventListener('message', onMessage)
-
-    // No init arrived in time: fall back. Standalone (no parent) → dev sample deck.
-    const timer = setTimeout(() => {
-      if (initialized) return
-      if (window.parent !== window) {
-        setError('Open this game from the Translator app')
-        setLoading(false)
-        return
-      }
-      initialized = true
-      setDevMode(true)
-      setCards(DEV_CARDS)
-      setLoading(false)
-    }, HANDSHAKE_TIMEOUT_MS)
-
-    return () => {
-      window.removeEventListener('message', onMessage)
-      clearTimeout(timer)
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+    boot()
+      .catch(reason => { if (!cancelled) setError(reason instanceof Error ? reason.message : t('errLoad')) })
+      .finally(() => { if (!cancelled) setLoading(false) })
+    return () => { cancelled = true }
   }, [])
 
-  async function initWithCredentials(init: TranslatorInit) {
-    try {
-      apiBaseRef.current = init.apiBase
-      tokenRef.current = init.accessToken
-
-      // Supabase path (real Translator): establish a session so token refresh works.
-      // The emulator omits supabase fields and we just use the Bearer token directly.
-      if (init.supabaseUrl && init.supabaseKey && init.accessToken && init.refreshToken) {
-        const client = createClient(init.supabaseUrl, init.supabaseKey, {
-          auth: { autoRefreshToken: false, persistSession: false },
-        })
-        supabaseRef.current = client
-        const { data, error: authErr } = await client.auth.setSession({
-          access_token: init.accessToken,
-          refresh_token: init.refreshToken,
-        })
-        if (authErr) throw authErr
-        tokenRef.current = data.session?.access_token ?? init.accessToken
-      }
-
-      if (!tokenRef.current) {
-        setError('Please log in to the Translator app first')
-        return
-      }
-
-      const cardsRes = await fetch(`${init.apiBase}/api/cards`, {
-        headers: { Authorization: `Bearer ${tokenRef.current}` },
-      })
-      if (!cardsRes.ok) {
-        setError('Failed to load cards')
-        return
-      }
-      const rawCards = await cardsRes.json()
-      const all: Card[] = Array.isArray(rawCards) ? rawCards.map(rowToCard) : []
-      const resolvedIds = init.cards?.length ? new Set(init.cards.map(c => c.cardId)) : null
-      const eligible = resolvedIds ? all.filter(c => resolvedIds.has(c.id)) : all
-
-      if (eligible.length < MIN_CARDS) {
-        setError(resolvedIds
-          ? 'Translator did not provide enough eligible cards for this game'
-          : `You need at least ${MIN_CARDS} cards to play this game`)
-        return
-      }
-      setCards(eligible)
-    } catch (err) {
-      setError('Failed to initialize game: ' + (err as Error).message)
-    } finally {
-      setLoading(false)
-    }
+  function practise(cardId: string, correct: boolean) {
+    practised.current = true
+    reportCardPractice(cardId, correct)
   }
 
-  // The cards API returns private Supabase Storage paths, not playable URLs.
-  // Download on demand with the authenticated client; PotatoGame turns the
-  // returned blob into a short-lived object URL and caches it per card.
-  const loadTtsFile = useCallback(async (path: string): Promise<Blob | null> => {
-    const client = supabaseRef.current
-    if (!client) return null
-    try {
-      const { data, error: downloadError } = await client.storage
-        .from(TTS_BUCKET)
-        .download(path)
-      if (downloadError) throw downloadError
-      return data
-    } catch (err) {
-      console.warn('TTS download failed:', err)
-      return null
-    }
-  }, [])
-
-  // Persist per-card hit counts back to Translator at game over (fire-and-forget).
-  async function saveScores(scores: CardScore[]) {
-    const updates = scores.filter(s => s.score > 0)
-    if (devMode || !updates.length || !apiBaseRef.current) return
-    let token = tokenRef.current
-    if (supabaseRef.current) {
-      const { data } = await supabaseRef.current.auth.getSession()
-      token = data.session?.access_token ?? token
-    }
-    if (!token) return
-    fetch(`${apiBaseRef.current}/api/cards/scores`, {
-      method: 'POST',
-      keepalive: true,
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${token}`,
-      },
-      body: JSON.stringify({ scores: updates }),
-    }).catch(err => console.warn('Score update request failed:', err))
-  }
-
-  function handleBack() {
-    if (window.parent !== window) sendGameClose()
+  function exit() {
+    if (window.parent !== window) bridge.current?.close()
     else window.location.reload()
   }
 
-  if (!error && loading) {
+  // The host shows its summary of the practised words after a result, and takes the player
+  // out of the game from there. So the result is sent when the player is done, not after each round.
+  function finish() {
+    if (window.parent !== window && practised.current) bridge.current?.reportResult({ outcome: 'completed' })
+    else exit()
+  }
+
+  if (loading) {
     return (
       <div className="screen">
-        <div className="panel"><p>Loading Canon Potato…</p></div>
+        <div className="panel"><p>{t('loading')}</p></div>
       </div>
     )
   }
@@ -224,7 +129,7 @@ function App() {
         <div className="panel">
           <h1>Canon Potato</h1>
           <p className="error-message">{error}</p>
-          <button onClick={handleBack} className="btn btn-primary">Back to Translator</button>
+          <button onClick={exit} className="btn btn-primary">{t('exit')}</button>
         </div>
       </div>
     )
@@ -233,9 +138,10 @@ function App() {
   return (
     <PotatoGame
       cards={cards}
-      onGameOver={saveScores}
-      onExit={handleBack}
-      loadTtsFile={loadTtsFile}
+      audio={audio}
+      onPractice={practise}
+      onFinish={finish}
+      onExit={exit}
       devMode={devMode}
     />
   )
